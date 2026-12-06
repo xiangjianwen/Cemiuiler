@@ -130,32 +130,237 @@ public abstract class BaseXposedInit implements IXposedHookLoadPackage, IXposedH
         mModulePath = startupParam.modulePath;
     }
 
+    /**
+     * Populates {@link #mPrefsMap}. Two independent channels are tried in order:
+     *
+     * <ol>
+     *   <li>{@code XSharedPreferences} - fast, and the normal path under LSPosed whose file
+     *       service can cross SELinux boundaries.</li>
+     *   <li>The module's own exported ContentProvider - a binder call, so it works even when the
+     *       framework's file service is a plain local accessor (Vector) and the calling process
+     *       has no permission on the module's private directory.</li>
+     * </ol>
+     *
+     * Both are logged unconditionally: the old failure path was reported through
+     * {@code logE}, but the success paths were silent, which made a broken preference channel
+     * look identical to a broken hook.
+     */
     public void setXSharedPrefs() {
-        if (mPrefsMap.size() == 0) {
-            XSharedPreferences mXSharedPreferences;
-            try {
-                mXSharedPreferences = new XSharedPreferences(Helpers.mAppModulePkg, PrefsUtils.mPrefsName);
-                mXSharedPreferences.makeWorldReadable();
+        if (mPrefsMap.size() != 0) {
+            logDetail("prefs already populated, " + mPrefsMap.size() + " keys, skipping reload");
+            return;
+        }
 
-                Map<String, ?> allPrefs = mXSharedPreferences == null ? null : mXSharedPreferences.getAll();
-                if (allPrefs == null || allPrefs.size() == 0) {
-                    mXSharedPreferences = new XSharedPreferences(new File(PrefsUtils.mPrefsFile));
-                    mXSharedPreferences.makeWorldReadable();
-                    allPrefs = mXSharedPreferences == null ? null : mXSharedPreferences.getAll();
-                    if (allPrefs == null || allPrefs.size() == 0) {
-                        XposedLogUtils.logE(
-                            "[UID" + android.os.Process.myUid() + "]",
-                            "Cannot read module's SharedPreferences, some mods might not work!"
-                        );
-                    } else {
-                        mPrefsMap.putAll(allPrefs);
-                    }
-                } else {
-                    mPrefsMap.putAll(allPrefs);
-                }
-            } catch (Throwable t) {
-                LogD("setXSharedPrefs", t);
+        final String scope = "[UID" + android.os.Process.myUid() + "][" + currentProcessName() + "]";
+        logDetail(scope + " prefs init: start");
+
+        // ---- Channel 1: XSharedPreferences ----
+        // Expected to fail on Vector, whose file service is a plain local accessor. Kept as the
+        // primary path because LSPosed serves it properly and it costs nothing to try.
+        try {
+            XSharedPreferences mXSharedPreferences =
+                new XSharedPreferences(Helpers.mAppModulePkg, PrefsUtils.mPrefsName);
+            mXSharedPreferences.makeWorldReadable();
+
+            Map<String, ?> allPrefs = mXSharedPreferences.getAll();
+            String via = "packageName";
+            if (allPrefs == null || allPrefs.size() == 0) {
+                mXSharedPreferences = new XSharedPreferences(new File(PrefsUtils.mPrefsFile));
+                mXSharedPreferences.makeWorldReadable();
+                allPrefs = mXSharedPreferences.getAll();
+                via = "file:" + PrefsUtils.mPrefsFile;
             }
+            if (allPrefs != null && allPrefs.size() > 0) {
+                mPrefsMap.putAll(allPrefs);
+                logDetail(scope + " prefs channel1 OK via " + via + " -> " + allPrefs.size() + " keys");
+            } else {
+                logDetail(scope + " prefs channel1 EMPTY via " + via);
+            }
+        } catch (Throwable t) {
+            logDetail(scope + " prefs channel1 THREW " + t);
+        }
+
+        // ---- Channel 2: module's exported ContentProvider ----
+        if (mPrefsMap.size() == 0) {
+            loadPrefsFromProvider(scope);
+        }
+
+        if (mPrefsMap.size() == 0) {
+            XposedLogUtils.logE(
+                "[UID" + android.os.Process.myUid() + "]",
+                "Cannot read module's SharedPreferences, some mods might not work!"
+            );
+            logRaw(scope + " prefs init: FAILED, every feature switch will read as default");
+        } else {
+            logDetail(scope + " prefs init: ready, " + mPrefsMap.size() + " keys");
+        }
+    }
+
+    /**
+     * Rebuilds the whole preference map over binder. The provider side answers {@code /dump} with
+     * three columns (key, type, value) so the entire file arrives in a single transaction instead
+     * of one round trip per key.
+     */
+    private void loadPrefsFromProvider(String scope) {
+        long start = System.currentTimeMillis();
+        try {
+            Class<?> atClass = Class.forName("android.app.ActivityThread");
+            Object activityThread = null;
+            try {
+                java.lang.reflect.Method m = atClass.getDeclaredMethod("currentActivityThread");
+                m.setAccessible(true);
+                activityThread = m.invoke(null);
+            } catch (Throwable ignored) {
+            }
+            if (activityThread == null) {
+                // Normal during initZygote: this channel is meant for per-process use.
+                logDetail(scope + " prefs channel2 SKIP: no ActivityThread in this process yet");
+                return;
+            }
+
+            android.content.Context context = null;
+            for (String name : new String[]{"getSystemContext", "getSystemUiContext"}) {
+                try {
+                    java.lang.reflect.Method m = atClass.getDeclaredMethod(name);
+                    m.setAccessible(true);
+                    context = (android.content.Context) m.invoke(activityThread);
+                } catch (Throwable ignored) {
+                }
+                if (context != null) {
+                    logDetail(scope + " prefs channel2 context via " + name);
+                    break;
+                }
+            }
+            if (context == null) {
+                logDetail(scope + " prefs channel2 SKIP: no system context");
+                return;
+            }
+
+            android.net.Uri uri =
+                android.net.Uri.parse("content://"
+                    + com.sevtinge.cemiuiler.provider.SharedPrefsProvider.AUTHORITY + "/dump");
+            android.database.Cursor c =
+                context.getContentResolver().query(uri, null, null, null, null);
+            if (c == null) {
+                logRaw(scope + " prefs channel2 FAIL: provider returned null for " + uri);
+                return;
+            }
+
+            int loaded = 0;
+            int skipped = 0;
+            try {
+                int ki = c.getColumnIndex("key");
+                int ti = c.getColumnIndex("type");
+                int vi = c.getColumnIndex("value");
+                if (ki < 0 || ti < 0 || vi < 0) {
+                    logRaw(scope + " prefs channel2 FAIL: unexpected columns "
+                        + java.util.Arrays.toString(c.getColumnNames()));
+                    return;
+                }
+                while (c.moveToNext()) {
+                    String key = c.getString(ki);
+                    String type = c.getString(ti);
+                    String value = c.getString(vi);
+                    if (key == null || type == null) {
+                        skipped++;
+                        continue;
+                    }
+                    try {
+                        switch (type) {
+                            case "boolean" -> mPrefsMap.put(key, Boolean.parseBoolean(value));
+                            case "int" -> mPrefsMap.put(key, Integer.valueOf(value));
+                            case "long" -> mPrefsMap.put(key, Long.valueOf(value));
+                            case "float" -> mPrefsMap.put(key, Float.valueOf(value));
+                            case "string" -> mPrefsMap.put(key, value == null ? "" : value);
+                            case "stringset" -> {
+                                java.util.Set<String> set = new java.util.LinkedHashSet<>();
+                                if (value != null && !value.isEmpty()) {
+                                    for (String item : value.split("\u0000")) set.add(item);
+                                }
+                                mPrefsMap.put(key, set);
+                            }
+                            default -> {
+                                skipped++;
+                                continue;
+                            }
+                        }
+                        loaded++;
+                    } catch (Throwable badValue) {
+                        skipped++;
+                    }
+                }
+            } finally {
+                c.close();
+            }
+            logDetail(scope + " prefs channel2 OK -> " + loaded + " keys"
+                + (skipped > 0 ? ", skipped " + skipped : "")
+                + " in " + (System.currentTimeMillis() - start) + "ms");
+            // Full key list, only for troubleshooting: it is the one thing that distinguishes
+            // "switch never saved" from "saved under a different name".
+            if (!mPrefsMap.getBoolean("settings_disable_detailed_log")) {
+                logDetail(scope + " prefs keys[" + mPrefsMap.size() + "] = " + summarizeKeys());
+            }
+        } catch (Throwable t) {
+            logRaw(scope + " prefs channel2 THREW " + t);
+        }
+    }
+
+    /**
+     * Flat list of the keys actually received, with their values for primitive types. Long values
+     * are clipped so a single line stays readable in the manager UI.
+     */
+    private static String summarizeKeys() {
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<String, ?> e : new java.util.TreeMap<>(mPrefsMap).entrySet()) {
+            if (sb.length() > 1500) {
+                sb.append("...");
+                break;
+            }
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(e.getKey());
+            Object v = e.getValue();
+            if (v instanceof Boolean || v instanceof Integer || v instanceof Long) {
+                sb.append('=').append(v);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Current process name, used purely to make the log lines identifiable. */
+    private static String currentProcessName() {
+        try {
+            Class<?> atClass = Class.forName("android.app.ActivityThread");
+            java.lang.reflect.Method m = atClass.getDeclaredMethod("currentProcessName");
+            m.setAccessible(true);
+            Object value = m.invoke(null);
+            if (value != null) return value.toString();
+        } catch (Throwable ignored) {
+        }
+        return "?";
+    }
+
+    /**
+     * Diagnostics must survive both release builds and the user-facing "disable detailed log"
+     * switch, otherwise a preference-channel failure is invisible. Prefixed so it is easy to grep.
+     */
+    /**
+     * Always printed, once per process. This is the only line that proves the module reached a
+     * given process, so it must not depend on the user-facing "disable detailed log" switch.
+     */
+    private static void logRaw(String msg) {
+        try {
+            de.robv.android.xposed.XposedBridge.log("[Cemiuiler][D]: " + msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Step-by-step trace, suppressed once the user turns detailed logging off. */
+    private static void logDetail(String msg) {
+        try {
+            if (!mPrefsMap.getBoolean("settings_disable_detailed_log")) {
+                de.robv.android.xposed.XposedBridge.log("[Cemiuiler][D]: " + msg);
+            }
+        } catch (Throwable ignored) {
         }
     }
 

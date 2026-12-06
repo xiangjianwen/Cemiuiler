@@ -18,8 +18,10 @@ android {
         applicationId namespace
         minSdk 30
         targetSdk 34
-        versionCode 130
-        versionName "1.3.130"
+        versionCode 144
+        versionName "1.3.144"
+        // Shown by the bootstrap log line so two rebuilds are distinguishable on-device.
+        buildConfigField "String", "BUILD_STAMP", "\"original\""
         project.archivesBaseName = "Cemiuiler"
         ndk {
             // noinspection ChromeOsAbiSupport
@@ -42,7 +44,20 @@ android {
 
     packagingOptions {
         resources {
-            excludes += "/META-INF/**"
+            // /META-INF/xposed must survive: Vector reads module.prop and java_init.list from
+            // there to decide the APK is a modern API 101 module. The rest is the usual
+            // dependency noise that used to be covered by a blanket "/META-INF/**".
+            excludes += "/META-INF/*.kotlin_module"
+            excludes += "/META-INF/*.version"
+            excludes += "/META-INF/LICENSE*"
+            excludes += "/META-INF/NOTICE*"
+            excludes += "/META-INF/DEPENDENCIES"
+            excludes += "/META-INF/AL2.0"
+            excludes += "/META-INF/LGPL2.1"
+            excludes += "/META-INF/*.properties"
+            excludes += "/META-INF/com/**"
+            excludes += "/META-INF/services/**"
+            pickFirsts += "/META-INF/**"
             excludes += "/kotlin/**"
             excludes += "/*.txt"
             excludes += "/*.bin"
@@ -125,6 +140,13 @@ android {
 
 dependencies {
     compileOnly(project(":hidden-api"))
+
+    // There is deliberately no modern (libxposed API 101) entry point here. Declaring one
+    // alongside assets/xposed_init makes Vector split its own state: the daemon reads
+    // META-INF/xposed/module.prop, treats the module as modern and keeps sending it a module-app
+    // binder ("failed to take its binder 3 times"), while the zygote side still picks LegacyBridge
+    // because that strategy wins in the builds our users run. Nobody then receives the binder.
+    // Legacy-only keeps one consistent code path and LSPosed still works unchanged.
 
     compileOnly files('libs/miui.jar')
     compileOnly files("libs/miui-framework.jar")

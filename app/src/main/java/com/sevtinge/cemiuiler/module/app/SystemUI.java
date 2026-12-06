@@ -184,7 +184,9 @@ public class SystemUI extends BaseModule {
         initHook(new QSDetailBackGround(), mPrefsMap.getInt("system_control_center_qs_detail_bg", 0) > 0);
         initHook(new GmsTile(), mPrefsMap.getBoolean("security_center_gms_open"));
         initHook(new FiveGTile(), mPrefsMap.getBoolean("system_control_center_5g_tile"));
-        initHook(new FlashLight(), mPrefsMap.getBoolean("security_flash_light"));
+        boolean flashLightSwitch = mPrefsMap.getBoolean("security_flash_light");
+        de.robv.android.xposed.XposedBridge.log("[Cemiuiler][F] switch security_flash_light=" + flashLightSwitch);
+        initHook(new FlashLight(), flashLightSwitch);
         initHook(new SunlightMode(), mPrefsMap.getStringAsInt("system_control_center_sunshine_new_mode", 0) != 0);
         initHook(new QSGridLabels(), mPrefsMap.getInt("system_control_center_old_qs_row", 1) > 1 ||
             mPrefsMap.getBoolean("system_control_center_qs_tile_label"));

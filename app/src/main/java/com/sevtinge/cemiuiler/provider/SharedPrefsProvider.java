@@ -19,6 +19,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class SharedPrefsProvider extends ContentProvider {
@@ -36,6 +37,7 @@ public class SharedPrefsProvider extends ContentProvider {
         uriMatcher.addURI(AUTHORITY, "stringset/*", 4);
         uriMatcher.addURI(AUTHORITY, "test/*", 5);
         uriMatcher.addURI(AUTHORITY, "shortcut_icon/*", 6);
+        uriMatcher.addURI(AUTHORITY, "dump", 7);
     }
 
     @Override
@@ -53,6 +55,16 @@ public class SharedPrefsProvider extends ContentProvider {
         List<String> parts = uri.getPathSegments();
         // Log.e("parts", String.valueOf(parts));
         MatrixCursor cursor = new MatrixCursor(new String[]{"data"});
+
+        // This provider is reachable from every process the module hooks, and those processes run
+        // with their own uid, so a uid allowlist is not an option. What can be guaranteed is that
+        // a failure to open the preference file never surfaces as a null cursor: callers would
+        // have to handle it, and the module's own reader treats null as "channel broken".
+        if (prefs == null) {
+            return uriMatcher.match(uri) == 7
+                ? new MatrixCursor(new String[]{"key", "type", "value"})
+                : cursor;
+        }
 
         switch (uriMatcher.match(uri)) {
             case 0 -> {
@@ -75,6 +87,46 @@ public class SharedPrefsProvider extends ContentProvider {
                 Set<String> strings = prefs.getStringSet(parts.get(1), new LinkedHashSet<>());
                 for (String str : strings) cursor.newRow().add("data", str);
                 return cursor;
+            }
+            case 7 -> {
+                // Whole-file dump, so a module process can rebuild its preference map in one
+                // query instead of one round trip per key. Vector has no privileged file service,
+                // and this provider is the only channel that survives SELinux either way.
+                if (prefs == null) return null;
+                MatrixCursor dump = new MatrixCursor(new String[]{"key", "type", "value"});
+                for (Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+                    Object value = entry.getValue();
+                    String type;
+                    String text;
+                    if (value instanceof Boolean) {
+                        type = "boolean";
+                        text = value.toString();
+                    } else if (value instanceof Integer) {
+                        type = "int";
+                        text = value.toString();
+                    } else if (value instanceof Long) {
+                        type = "long";
+                        text = value.toString();
+                    } else if (value instanceof Float) {
+                        type = "float";
+                        text = value.toString();
+                    } else if (value instanceof String) {
+                        type = "string";
+                        text = (String) value;
+                    } else if (value instanceof Set) {
+                        type = "stringset";
+                        StringBuilder joined = new StringBuilder();
+                        for (Object item : (Set<?>) value) {
+                            if (joined.length() > 0) joined.append('\u0000');
+                            joined.append(item);
+                        }
+                        text = joined.toString();
+                    } else {
+                        continue;
+                    }
+                    dump.newRow().add(entry.getKey()).add(type).add(text);
+                }
+                return dump;
             }
         }
         return null;

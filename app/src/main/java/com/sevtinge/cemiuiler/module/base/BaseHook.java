@@ -35,11 +35,23 @@ public abstract class BaseHook {
         try {
             setLoadPackageParam(lpparam);
             init();
+            // Detail level only: a healthy install should not emit one line per hook.
             if (detailLog && isNotReleaseVersion) {
                 XposedLogUtils.logI(TAG, "Hook Success.");
             }
         } catch (Throwable t) {
+            // Failures stay visible in every build. A hook that silently did nothing is exactly
+            // the class of bug this module keeps hitting, and the stock logger is stripped from
+            // release builds, hence the extra raw line.
             XposedLogUtils.logE(TAG, "Hook Failed", t);
+            logRaw("Hook FAILED: " + TAG + " -> " + t);
+        }
+    }
+
+    private void logRaw(String msg) {
+        try {
+            XposedBridge.log("[Cemiuiler][D]: " + msg);
+        } catch (Throwable ignored) {
         }
     }
 
