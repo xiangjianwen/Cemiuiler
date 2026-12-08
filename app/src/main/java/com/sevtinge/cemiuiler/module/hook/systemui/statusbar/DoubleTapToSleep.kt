@@ -5,7 +5,7 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import com.github.kyuubiran.ezxhelper.ClassUtils.loadClass
+import com.github.kyuubiran.ezxhelper.ClassUtils.loadClassOrNull
 import com.github.kyuubiran.ezxhelper.HookFactory.`-Static`.createHook
 import com.github.kyuubiran.ezxhelper.finders.MethodFinder.`-Static`.methodFinder
 import com.sevtinge.cemiuiler.module.base.BaseHook
@@ -29,9 +29,13 @@ object DoubleTapToSleep : BaseHook() {
 
     override fun init() {
         val target = "com.android.systemui.statusbar.phone.MiuiPhoneStatusBarView"
-        loadClass(target).methodFinder().first {
+        // Vector may invoke handleLoadPackage more than once, sometimes with a classLoader that
+        // does not own SystemUI. In that pass the target is absent; skip quietly instead of
+        // throwing, which would be logged as a Hook Failed even though another pass succeeded.
+        val clazz = loadClassOrNull(target) ?: return
+        clazz.methodFinder().firstOrNull {
             name == "onFinishInflate"
-        }.createHook {
+        }?.createHook {
             before {
                 val view = it.thisObject as ViewGroup
                 attachListener(view)

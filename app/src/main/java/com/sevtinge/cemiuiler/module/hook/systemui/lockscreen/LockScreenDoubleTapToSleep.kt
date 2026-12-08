@@ -5,7 +5,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
-import com.github.kyuubiran.ezxhelper.ClassUtils.loadClass
+import com.github.kyuubiran.ezxhelper.ClassUtils.loadClassOrNull
 import com.github.kyuubiran.ezxhelper.HookFactory.`-Static`.createHook
 import com.github.kyuubiran.ezxhelper.finders.MethodFinder.`-Static`.methodFinder
 import com.sevtinge.cemiuiler.module.base.BaseHook
@@ -16,13 +16,16 @@ import de.robv.android.xposed.XposedHelpers.setAdditionalInstanceField
 
 object LockScreenDoubleTapToSleep : BaseHook() {
     override fun init() {
-        loadClass(
-            if (isAndroidU())
-                "com.android.systemui.shade.NotificationsQuickSettingsContainer"
-            else
-                "com.android.systemui.statusbar.phone.NotificationsQuickSettingsContainer").methodFinder().first {
+        val target = if (isAndroidU())
+            "com.android.systemui.shade.NotificationsQuickSettingsContainer"
+        else
+            "com.android.systemui.statusbar.phone.NotificationsQuickSettingsContainer"
+        // Skip quietly when this class is not owned by the current classLoader (Vector can pass
+        // a classLoader from another process); another pass with the real SystemUI loader wins.
+        val clazz = loadClassOrNull(target) ?: return
+        clazz.methodFinder().firstOrNull {
             name == "onFinishInflate"
-        }.createHook {
+        }?.createHook {
             before {
                 val view = it.thisObject as View
                 setAdditionalInstanceField(view, "currentTouchTime", 0L)

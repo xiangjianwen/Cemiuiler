@@ -105,14 +105,16 @@ object ChargingCVP : BaseHook() {
             }
         }
 
-        loadClass(mBottomChargeClass).methodFinder()
-            .filterByName("getChargingHintText")
+        // ChargeUtils lives in a different package across MIUI versions and may be absent in the
+        // classLoader Vector passes on some passes. Skip quietly; the real SystemUI pass hooks it.
+        loadClassOrNull(mBottomChargeClass)?.methodFinder()
+            ?.filterByName("getChargingHintText")
             /*.filterByParamTypes(
                 Context::class.java,
                 Boolean::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType
             )*/
-            .first().createHook {
+            ?.firstOrNull()?.createHook {
                 after {
                     it.result?.let { result ->
                         it.result = result as String + getCVP()
